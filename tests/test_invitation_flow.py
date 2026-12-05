@@ -116,10 +116,8 @@ class TestFormBasedStrategy:
         strategy = FormBasedStrategy()
         fields = strategy.get_required_fields()
 
-        assert "username" in fields
-        assert "email" in fields
-        assert "password" in fields
-        assert "confirm_password" in fields
+        # Fork: email and password are optional at guest signup.
+        assert fields == ["username"]
 
 
 class TestPlexOAuthStrategy:
