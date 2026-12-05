@@ -56,6 +56,8 @@ with app.test_request_context('/j/SYNTH12345?username=Original.Name',method='POS
 check(any(getattr(v,'min',None)==8 for v in PASSWORD_VALIDATORS),'admin password requirements unchanged')
 check('form.email(' not in Path('/app/app/templates/welcome-jellyfin.html').read_text(),'email field absent from Jellyfin signup')
 check('name="email"' not in Path('/app/app/templates/hybrid-password-form.html').read_text(),'email field absent from hybrid signup')
+choose=Path('/app/app/templates/choose-password.html').read_text()
+check('minlength' not in choose and 'required' not in choose,'mixed-invite password step allows a blank password')
 from app.extensions import db
 import app.services.media.jellyfin as jellyfin
 from app.models import User
