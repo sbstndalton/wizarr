@@ -134,19 +134,19 @@ with app.app_context():
  connection.media_server=server
  db.session.add(connection);db.session.commit()
  client=companion.OverseerrClient()
- with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':''}),patch.object(companion.requests,'post') as post:
+ with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':''}),patch.object(companion.outbound,'post') as post:
   check(client.invite_user('import-synth','',connection)['status']=='info_only' and not post.called,'Seerr import is opt-in')
  created=Mock(status_code=201);created.json.return_value=[]
  found=Mock(status_code=200);found.json.return_value={'jellyfinUserId':'c'*32}
- with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':'true'}),patch.object(companion.requests,'post',return_value=created) as post,patch.object(companion.requests,'get',return_value=found):
+ with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':'true'}),patch.object(companion.outbound,'post',return_value=created) as post,patch.object(companion.outbound,'get',return_value=found):
   result=client.invite_user('import-synth','',connection,password='never-forward')
   check(result['status']=='success','existing or newly imported Seerr identity confirmed by media ID')
   check(post.call_args.kwargs['json']=={'jellyfinUserIds':['c'*32]} and not post.call_args.kwargs['allow_redirects'],'import sends only exact media ID, without password or privilege grants')
  failed=Mock(status_code=500)
- with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':'true'}),patch.object(companion.requests,'post',return_value=failed),patch.object(companion.requests,'get') as get:
+ with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':'true'}),patch.object(companion.outbound,'post',return_value=failed),patch.object(companion.outbound,'get') as get:
   check(client.invite_user('import-synth','',connection)['status']=='error' and not get.called,'Seerr failure is reported without false success')
  ready=Mock(status_code=200);ready.json.return_value={'results':[]}
- with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':'true'}),patch.object(companion.requests,'get',return_value=ready):
+ with patch.dict(os.environ,{'WIZARR_IMPORT_JELLYFIN_TO_SEERR':'true'}),patch.object(companion.outbound,'get',return_value=ready):
   check(client.test_connection(connection)['status']=='success','Seerr connection test validates API access for Jellyfin imports')
  print(checks,'synthetic Wizarr checks passed')
 
