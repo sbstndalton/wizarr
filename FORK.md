@@ -35,7 +35,11 @@ docker run -d --name wizarr -p 5690:5690 \
   wizarr-community:2026.10.1-sbstndalton.5
 ```
 
-Replace the database path and user/group IDs with your deployment values. For an existing installation, back up the database and configuration, then recreate its container using the fork image while preserving its environment, network, ports, and database mount. Do not run two writers against the same database. This source release does not publish a prebuilt container image.
+Replace the database path and user/group IDs with your deployment values. For an existing installation, back up the database and configuration, then recreate its container using the fork image while preserving its environment, network, ports, and database mount. Do not run two writers against the same database.
+
+### Published images
+
+Publishing a release in this fork (not a pre-release) builds its image, runs the fork checks on it and pushes it to `ghcr.io/sbstndalton/wizarr` under the release tag and `stable`. The tag must be on `main`, look like `2026.12.0-sbstndalton.1` and match the version in this file. Merging to `main` publishes nothing. A server that follows `stable` can run a release minutes after it is published, so back up first and publish only what you want to run.
 
 ## Keep the fork updated
 
@@ -59,6 +63,6 @@ git push -u origin update-upstream-YYYY-MM-DD
 
 If `upstream` already exists, skip the `remote add` command. Open a pull request into this fork's `main` and wait for the fork build/check workflow before merging. GitHub's **Sync fork** button can also merge upstream, but never use **Discard commits**: that removes the custom changes. Conflicts need manual resolution. Review upstream migrations/release notes, choose a new fork release tag, and back up before deploying the rebuilt image.
 
-[Compare this fork with upstream](https://github.com/wizarrrr/wizarr/compare/main...sbstndalton:wizarr:main). Updates are mergeable; they are not automatically deployed to a live server.
+[Compare this fork with upstream](https://github.com/wizarrrr/wizarr/compare/main...sbstndalton:wizarr:main). Merging an update never deploys it. Only a published release does, and only on a server set up to follow `stable`.
 
-The dedicated **Fork build and onboarding checks** workflow builds the full image and runs isolated synthetic checks. Upstream publishing/Discord/translation workflows remain in source for easier merges but are disabled in this fork's GitHub settings. Keep them disabled when syncing upstream. Agent folders and instruction files are excluded from the current fork source.
+The dedicated **Fork build and onboarding checks** workflow builds the full image and runs isolated synthetic checks. Upstream publishing/Discord/translation workflows remain in source for easier merges but are disabled in this fork's GitHub settings. Keep them disabled when syncing upstream. This fork publishes only through **Fork release image** (`fork-release.yml`). Agent folders and instruction files are excluded from the current fork source.
