@@ -18,7 +18,7 @@ from flask_babel import gettext as _
 
 from app.extensions import db, limiter
 from app.models import Invitation, MediaServer, Settings, User, invitation_servers
-from app.services import plex_join
+from app.services import fork_signup, plex_join
 from app.services.invites import (
     claim_invitation,
     is_invite_valid,
@@ -105,7 +105,7 @@ def favicon():
 @limiter.limit("50 per minute")
 def invite(code):
     if request.args.get("username"):
-        session["invite_prefill_code"] = code
+        session["invite_prefill_code"] = code.lower()
         session["invite_prefill_username"] = request.args["username"][:32]
     from app.services.invitation_flow import InvitationFlowManager
 
@@ -374,6 +374,7 @@ def join():
 
         form = JoinForm()
         form.code.data = code
+        form.rules = fork_signup.signup_rules(invitation, [server])
         colors = _get_server_colors(server_type)
         return render_template(
             "welcome-jellyfin.html",
@@ -537,6 +538,25 @@ def _password_step(
     return (invitation, plex_user, servers), None
 
 
+def _password_page(
+    code: str,
+    invitation: Invitation,
+    plex_user: User,
+    servers: list[MediaServer],
+    error: str | None = None,
+) -> str:
+    """The password step: the Plex row is done, the other servers wait."""
+    return render_template(
+        "choose-password.html",
+        code=code,
+        invitation=invitation,
+        plex_user=plex_user,
+        servers=servers,
+        rules=fork_signup.signup_rules(invitation, servers),
+        error=error,
+    )
+
+
 def _create_remaining_accounts(
     code: str,
     invitation: Invitation,
@@ -568,9 +588,11 @@ def _create_remaining_accounts(
                 code=code,
                 username=username,
             )
-            return render_template(
-                "choose-password.html",
-                code=code,
+            return _password_page(
+                code,
+                invitation,
+                plex_user,
+                servers,
                 error=_(
                     "Your Plex username is already used by another account on "
                     "this server. Ask the server admin for help."
@@ -592,9 +614,11 @@ def _create_remaining_accounts(
                 username=username,
                 error=ldap_result,
             )
-            return render_template(
-                "choose-password.html",
-                code=code,
+            return _password_page(
+                code,
+                invitation,
+                plex_user,
+                servers,
                 error=_(
                     "Your account could not be created. Contact the server "
                     "administrator."
@@ -611,6 +635,7 @@ def _create_remaining_accounts(
 
     failed = []
     created = 0
+    name_taken = False
     for srv in servers:
         if srv.server_type not in ("jellyfin", "emby", "audiobookshelf", "romm"):
             continue  # unknown server type
@@ -620,18 +645,20 @@ def _create_remaining_accounts(
         if _has_account(invitation, srv, plex_user):
             continue
 
+        media_browser = srv.server_type in ("jellyfin", "emby")
+        unfinished = None
         try:
             client = get_client_for_media_server(srv)
             permissions = _media_permission_flags(invitation, srv)
-            if srv.server_type in ("jellyfin", "emby"):
-                uid = client.create_user(username, pw)
+            if media_browser:
+                uid = unfinished = client.create_user(username, pw)
                 permissions = _apply_safe_media_user_policy(
                     client, uid, invitation, srv
                 )
+                if libraries := fork_signup.invited_libraries(invitation, srv.id):
+                    client._set_specific_folders(uid, libraries)
             else:
                 uid = client.create_user(username, pw, email=email)
-
-            # set library permissions (simplified: full access)
 
             # Calculate server-specific expiry for this user
             user_expires = calculate_user_expiry(invitation, srv.id)
@@ -651,12 +678,20 @@ def _create_remaining_accounts(
             new_user.allow_camera_upload = permissions["allow_mobile_uploads"]
             db.session.add(new_user)
             db.session.commit()
+            unfinished = None
 
             invitation.used_by = invitation.used_by or new_user
             mark_server_used(invitation, srv.id, new_user)
             created += 1
+
+            if srv.server_type == "jellyfin":
+                fork_signup.copy_home_layout(client, uid)
+            fork_signup.tell_companions(username, email or "", srv.id, pw)
         except Exception as exc:
             db.session.rollback()
+            if unfinished:
+                fork_signup.discard_account(client, unfinished)
+            name_taken = name_taken or isinstance(exc, fork_signup.UsernameTaken)
             failed.append(srv.name)
             import logging
 
@@ -668,10 +703,17 @@ def _create_remaining_accounts(
         if not created and ldap_handler.remove_created_user():
             plex_join.set_flag("ldap_user_created", False)
         # Keep the Plex step, so that the invitee can try again.
-        return render_template(
-            "choose-password.html",
-            code=code,
+        return _password_page(
+            code,
+            invitation,
+            plex_user,
+            servers,
             error=_(
+                "Your Plex username is already used by another account on "
+                "this server. Ask the server admin for help."
+            )
+            if name_taken
+            else _(
                 "Wizarr could not create your account on %(servers)s. Try again.",
                 servers=", ".join(failed),
             ),
@@ -701,15 +743,12 @@ def password_prompt(code):
         pw = request.form.get("password") or ""
         confirm = request.form.get("confirm") or ""
         generate = bool(request.form.get("generate"))
-        # Fork: guest passwords are optional (blank allowed) and up to 128
-        # characters, as on the Jellyfin signup form. Other media backends
-        # may still apply their own rules.
-        if not generate and (pw != confirm or len(pw) > 128):
-            return render_template(
-                "choose-password.html",
-                code=code,
-                error="Passwords must match and be at most 128 characters.",
-            )
+        # Fork: how long a password must be depends on the invitation's servers
+        error = fork_signup.signup_rules(invitation, servers).password_error(pw)
+        if pw != confirm:
+            error = "Passwords do not match."
+        if error and not generate:
+            return _password_page(code, invitation, plex_user, servers, error=error)
 
         # Generate a strong password only when the invitee asks for one
         if generate:
@@ -740,7 +779,7 @@ def password_prompt(code):
             release_invitation(invitation, server_ids, claim)
 
     # GET request – show form
-    return render_template("choose-password.html", code=code)
+    return _password_page(code, invitation, plex_user, servers)
 
 
 # Proxied images are posters and artwork, which seldom change. A long browser

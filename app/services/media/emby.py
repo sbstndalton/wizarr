@@ -2,10 +2,10 @@ import logging
 from typing import TYPE_CHECKING
 
 import structlog
-from sqlalchemy import or_
 
 from app.extensions import db
 from app.models import Invitation, MediaServer, User
+from app.services import fork_signup
 
 from .auth_headers import media_browser_auth_headers
 from .client_base import get_http_session, register_media_client
@@ -310,7 +310,7 @@ class EmbyClient(JellyfinClient):
 
         # Get the user that was just created
         user = User.query.filter(
-            or_(User.username == username, User.email == email),
+            fork_signup.same_account(username, email),
             User.server_id == server_id,
         ).first()
 

@@ -54,25 +54,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Check guest onboarding without network or production data
-        run: |
-          docker run --rm --network none -e PYTHONPATH=/app \
-            --entrypoint /app/.venv/bin/python \
-            -v "$PWD/tests/fork_onboarding_smoke.py:/tmp/fork_onboarding_smoke.py:ro" \
-            "$IMAGE:$VERSION" /tmp/fork_onboarding_smoke.py
-
-      - name: Check that it starts and reports its version
-        run: |
-          docker run -d --name boot --network none "$IMAGE:$VERSION"
-          for _ in $(seq 1 60); do
-            if docker exec boot curl -fsS http://127.0.0.1:5690/health; then
-              test "$(docker exec boot printenv APP_VERSION)" = "$VERSION"
-              exit 0
-            fi
-            sleep 1
-          done
-          docker logs --tail 100 boot
-          exit 1
+      - name: Start the image and sign a guest up, without network or real accounts
+        run: tests/fork-image-check.sh "$IMAGE:$VERSION" "$VERSION"
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

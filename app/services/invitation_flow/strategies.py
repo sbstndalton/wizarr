@@ -117,7 +117,7 @@ class HybridStrategy(AuthenticationStrategy):
             return False, "Plex OAuth required", {"next_step": "plex_oauth"}
 
         # Have Plex token, now need password for other servers
-        if "password" not in form_data:
+        if not form_data.get("password"):
             return (
                 False,
                 "Password required for local servers",
@@ -138,7 +138,7 @@ class HybridStrategy(AuthenticationStrategy):
 
     def get_required_fields(self) -> list[str]:
         """Required fields depend on authentication stage."""
-        return ["username"]
+        return ["username", "email", "password", "confirm_password"]
 
 
 class StrategyFactory:
