@@ -445,7 +445,7 @@ def test_directory_accounts_need_an_email_and_a_password(session, servers, enabl
     from app.models import LDAPConfiguration
     from app.services.fork_signup import signup_rules
 
-    LDAPConfiguration.query.delete()  # other tests leave theirs
+    LDAPConfiguration.query.delete()
     invitation = _invite(session, servers, "LDAP01", "jellyfin", create_ldap_user=True)
     if enabled is not None:
         session.add(
@@ -461,6 +461,8 @@ def test_directory_accounts_need_an_email_and_a_password(session, servers, enabl
 
     rules = signup_rules(invitation, invitation.servers)
 
+    LDAPConfiguration.query.delete()
+    session.commit()
     assert rules.needs_email is bool(enabled)
     assert rules.min_password == (8 if enabled else 0)
 
