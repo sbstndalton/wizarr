@@ -780,6 +780,15 @@ class InvitationsListResource(Resource):
                 }
                 return make_response(jsonify(response_data), 400)
 
+            # Fork: an id that no longer exists used to be dropped, and with no id
+            # left the invitation opened every library.
+            wanted = {str(lid) for lid in data.get("library_ids") or []}
+            known = Library.query.filter(Library.server_id.in_(server_ids))
+            unknown = sorted(wanted - {str(library.id) for library in known})
+            if unknown:
+                message = f"Library IDs {unknown} not found on the selected servers"
+                return {"error": message}, 400
+
             # Create a form-like object that create_invite expects
             class FormLike:
                 def __init__(self, data):
@@ -816,7 +825,7 @@ class InvitationsListResource(Resource):
                     "duration": data.get("duration", "unlimited"),
                     "unlimited": data.get("unlimited", True),
                     "libraries": [
-                        str(lid) for lid in data.get("library_ids", [])
+                        str(lid) for lid in data.get("library_ids") or []
                     ],  # Convert to strings
                     "allow_downloads": data.get("allow_downloads", False),
                     "allow_live_tv": data.get("allow_live_tv", False),

@@ -548,3 +548,31 @@ def test_a_late_failure_never_removes_a_finished_account(
 
     assert list(servers.users.values()) == ["viewer"]
     assert User.query.filter_by(username="viewer").count() == 1
+
+
+def test_api_refuses_libraries_that_do_not_exist(app, client, session, servers):
+    """Such an invitation would open every library instead of the chosen ones."""
+    import hashlib
+
+    from app.models import AdminAccount, ApiKey
+
+    server, other = _server(servers, "jellyfin"), _server(servers, "emby")
+    server.verified = True
+    library = Library(name="movies", external_id="movies", server=server)
+    elsewhere = Library(name="shows", external_id="shows", server=other)
+    owner = AdminAccount(username="owner", password_hash="x")
+    key = ApiKey(name="t", key_hash=hashlib.sha256(b"key").hexdigest())
+    key.created_by = owner
+    session.add_all([server, other, library, elsewhere, owner, key])
+    session.commit()
+
+    def create(*library_ids):
+        body = {"server_ids": [server.id], "library_ids": list(library_ids)}
+        reply = client.post("/api/invitations", json=body, headers={"X-API-Key": "key"})
+        return reply.status_code
+
+    assert create(library.id) == 201
+    assert create(999) == 400
+    assert create(library.id, elsewhere.id) == 400
+    assert create() == 201
+    assert Invitation.query.count() == 2
