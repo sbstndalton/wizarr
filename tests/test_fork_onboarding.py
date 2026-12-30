@@ -212,6 +212,111 @@ def test_an_account_made_after_the_timeout_is_still_set_up(
     assert servers.policies[_new_id(servers, "viewer")]["EnabledFolders"] == ["movies"]
 
 
+@pytest.mark.parametrize("server_type", ["jellyfin", "emby"])
+@pytest.mark.parametrize("answer", ["late", 504, 400])
+def test_a_name_that_two_guests_ask_for_at_once_goes_to_one(
+    client, session, servers, server_type, answer
+):
+    """The second one must not take over, or remove, the account of the first."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.services import fork_signup
+    from app.services.media.service import get_client_for_media_server
+
+    _invite(session, servers, "TWICE1", server_type)
+    media = get_client_for_media_server(MediaServer.query.one())
+    media.timeout = 0.4 if answer == "late" else 5
+    servers.delay["/Users/New"] = 0.8 if answer == "late" else 0.2
+    if answer != "late":
+        servers.lost = answer
+    app = client.application
+
+    def signup(_):
+        with app.app_context():
+            try:
+                return media.create_user("viewer", "secret")
+            except Exception as exc:
+                return type(exc)
+
+    with ThreadPoolExecutor(2) as pool:
+        results = set(pool.map(signup, range(2)))
+
+    assert fork_signup.UsernameTaken in results
+    made = next(iter(servers.users))
+    # The server's own refusal (400) says nothing about who owns the name
+    assert (made in results) is (answer != 400)
+    assert len(servers.users) == 1
+
+
+def test_an_account_that_wizarr_knows_is_never_taken_over(client, session, servers):
+    import requests
+
+    from app.services import fork_signup
+    from app.services.media.service import get_client_for_media_server
+
+    invitation = _invite(session, servers, "KNOWN1", "jellyfin")
+    server = invitation.servers[0]
+    session.add(User(token="7" * 32, username="viewer", code="X", server_id=server.id))
+    session.commit()
+
+    def create():
+        servers.users["7" * 32] = "viewer"
+        raise requests.ReadTimeout
+
+    with pytest.raises(requests.ReadTimeout):
+        fork_signup.new_account_id(
+            get_client_for_media_server(server), "viewer", create
+        )
+
+
+@pytest.mark.parametrize(
+    ("picked", "opened"),
+    [
+        ([], ["a", "b"]),
+        (["a", "b"], ["a", "b"]),  # all that are enabled, but not "hidden"
+        (["a", "hidden"], ["a", "hidden"]),
+        (["elsewhere"], ["a", "b"]),
+    ],
+)
+@pytest.mark.parametrize("enabled", [True, False])
+def test_audiobookshelf_opens_only_the_invited_libraries(
+    client, session, servers, picked, opened, enabled
+):
+    invitation = _invite(
+        session, servers, "BOOKS1", "audiobookshelf", "jellyfin", seerr=False
+    )
+    shelf, other = invitation.servers
+    names = {
+        name: Library(name=name, external_id=name, enabled=on and enabled, server=srv)
+        for name, on, srv in [
+            ("a", True, shelf),
+            ("b", True, shelf),
+            ("hidden", False, shelf),
+            ("elsewhere", True, other),
+        ]
+    }
+    session.add_all(names.values())
+    invitation.libraries.extend(names[name] for name in picked)
+    session.commit()
+
+    response = _signup(
+        client,
+        "BOOKS1",
+        "viewer",
+        email="v@example.com",
+        password="long enough",
+        confirm_password="long enough",
+    )
+
+    assert response.status_code == 302
+    (user,) = servers.shelf.values()
+    assert user["permissions"]["accessAllLibraries"] is False
+    if enabled or set(picked) & {"a", "b"}:
+        assert sorted(user["librariesAccessible"]) == opened
+    else:
+        assert not {"a", "b", "hidden"} & set(user["librariesAccessible"])
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_mixed_audiobookshelf_account_gets_the_invited_rights(
     client, session, servers, monkeypatch, fails
@@ -524,16 +629,36 @@ def test_an_invite_must_open_a_library_on_each_server(session, servers):
     session.commit()
     ids = {library.name: str(library.id) for library in Library.query}
 
-    def form(*libraries):
+    def form(*libraries, opened=(movies, private)):
         return MultiDict(
             [("server_ids", str(movies.id)), ("server_ids", str(private.id))]
-            + [("expires", "never"), ("library_picker_used", "1")]
+            + [("expires", "never")]
+            + [("library_picker_used", str(server.id)) for server in opened]
             + [("libraries", ids[name]) for name in libraries]
         )
 
     with pytest.raises(ValueError, match="library of Emby"):
         create_invite(form("movies"))
     assert len(create_invite(form("movies", "private")).libraries) == 2
+    # A picker that was never opened means every enabled library there
+    assert len(create_invite(form("movies", opened=[movies])).libraries) == 1
+
+
+def test_each_library_picker_names_its_server(app, session, servers):
+    from flask import render_template
+
+    server = _server(servers, "jellyfin")
+    session.add(server)
+    session.commit()
+
+    with app.test_request_context():
+        picker = render_template(
+            "partials/server_library_picker.html",
+            servers=[server],
+            server_libs={server.id: []},
+        )
+
+    assert f'name="library_picker_used" value="{server.id}"' in picker
 
 
 # ─── What the guest may type ────────────────────────────────────────────────

@@ -23,6 +23,7 @@ class FakeServers:
         self.shelf = {}  # Audiobookshelf user id -> user
         self.calls = []
         self.bodies = []
+        self.lost = None  # status that hides a finished /Users/New, like a proxy
         self.fail = set()  # (method, path prefix) pairs that answer 500
         self.delay = {}  # path prefix -> seconds
         fake = self
@@ -69,6 +70,8 @@ class FakeServers:
         if path == "/Users/New":
             user_id = f"{len(self.users) + 1:032x}"
             self.users[user_id] = body["Name"]
+            if self.lost:
+                return self.lost, {}
             return 200, {"Id": user_id}
         if parts[0] == "Users" and method == "DELETE":
             self.users.pop(parts[1], None)

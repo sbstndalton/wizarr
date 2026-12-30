@@ -119,12 +119,6 @@ def server_without_a_library(
     return None
 
 
-def refuse_taken_name(client, username: str) -> None:
-    """Ask the server itself: Wizarr's list lacks the accounts made elsewhere."""
-    if _account_id(client, username):
-        raise UsernameTaken(f"{username} already exists on the media server")
-
-
 def _account_id(client, username: str) -> str | None:
     for user in client.get("/Users").json():
         if user.get("Name", "").casefold() == username.casefold():
@@ -132,20 +126,44 @@ def _account_id(client, username: str) -> str | None:
     return None
 
 
+_creating: set[tuple[str, str]] = set()
+_creating_lock = threading.Lock()
+
+
 def new_account_id(client, username: str, create: Callable[[], Any]) -> str:
     """Create an account whose name was free, also when the answer gets lost.
 
-    A slow server may finish the account after the timeout. Left alone, it would
-    open every library and block the name.
+    A slow server, or a proxy in front of it, can give up on an account that
+    does get made. Left alone it would open every library and block the name.
+    Only one signup at a time may use a name, so an account that is there
+    afterwards is this guest's own.
     """
-    refuse_taken_name(client, username)
+    key = (client.url, username.casefold())
+    with _creating_lock:
+        if key in _creating:
+            raise UsernameTaken(f"{username} is being created right now")
+        _creating.add(key)
     try:
-        return create().json()["Id"]
-    except requests.Timeout:
-        user_id = _account_id(client, username)
-        if user_id is None:
-            raise
-        return user_id
+        if _account_id(client, username):
+            raise UsernameTaken(f"{username} already exists on the media server")
+        try:
+            return create().json()["Id"]
+        except requests.RequestException as exc:
+            user_id = _account_id(client, username) if _answer_lost(exc) else None
+            if user_id is None or User.query.filter_by(token=user_id).first():
+                raise
+            return user_id
+    finally:
+        with _creating_lock:
+            _creating.discard(key)
+
+
+def _answer_lost(exc: requests.RequestException) -> bool:
+    """Did the request arrive, and only its answer not come back?"""
+    if isinstance(exc, requests.HTTPError):
+        return exc.response is not None and exc.response.status_code in (502, 503, 504)
+    lost = isinstance(exc, (requests.ReadTimeout, requests.ConnectionError))
+    return lost and not isinstance(exc, requests.ConnectTimeout)
 
 
 def discard_account(client, user_id: str) -> None:
