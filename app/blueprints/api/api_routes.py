@@ -5,11 +5,13 @@ import hashlib
 import logging
 import traceback
 from functools import wraps
+from typing import Any, cast
 
 from flask import Blueprint, current_app, request
 from flask_login import current_user
 from flask_restx import Resource, abort
 from sqlalchemy import func
+from sqlalchemy.orm import selectinload
 
 from app.extensions import api, db
 from app.models import (
@@ -666,7 +668,12 @@ class InvitationsListResource(Resource):
         try:
             logger.info("API: Listing all invitations")
 
-            invitations = Invitation.query.all()
+            # Fork: a fixed number of queries, however long the list is
+            invitations = Invitation.query.options(
+                selectinload(cast(Any, Invitation.servers)),
+                selectinload(cast(Any, Invitation.used_by)),
+            ).all()
+            display_infos = {}
             invitations_list = []
 
             for invitation in invitations:
@@ -683,7 +690,10 @@ class InvitationsListResource(Resource):
                         servers = [server]
 
                 # Use server name resolver for display name logic
-                display_info = get_display_name_info(servers)
+                server_ids = tuple(server.id for server in servers)
+                if server_ids not in display_infos:
+                    display_infos[server_ids] = get_display_name_info(servers)
+                display_info = display_infos[server_ids]
 
                 # Convert specific_libraries from string to list of integers
                 specific_libraries = []

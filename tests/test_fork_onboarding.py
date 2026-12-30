@@ -576,3 +576,36 @@ def test_api_refuses_libraries_that_do_not_exist(app, client, session, servers):
     assert create(library.id, elsewhere.id) == 400
     assert create() == 201
     assert Invitation.query.count() == 2
+
+
+def test_api_lists_invitations_with_a_fixed_number_of_queries(client, session, servers):
+    from sqlalchemy import event
+
+    from app.blueprints.api.api_routes import InvitationsListResource
+    from app.extensions import db
+
+    listing = InvitationsListResource.get.__wrapped__.__wrapped__
+    queries = []
+
+    def count_queries():
+        session.expire_all()
+        queries.clear()
+        assert listing(InvitationsListResource())["count"] == Invitation.query.count()
+        return len(queries)
+
+    def remember(*args):
+        queries.append(args[2])
+
+    first = _invite(session, servers, "QUERY0", "jellyfin", seerr=False)
+    event.listen(db.engine, "before_cursor_execute", remember)
+    try:
+        with client.application.test_request_context("/"):
+            few = count_queries()
+            for number in range(1, 20):
+                invitation = Invitation(code=f"QUERY{number}", used=False)
+                invitation.servers.append(first.servers[0])
+                session.add(invitation)
+            session.commit()
+            assert count_queries() <= few + 1
+    finally:
+        event.remove(db.engine, "before_cursor_execute", remember)
