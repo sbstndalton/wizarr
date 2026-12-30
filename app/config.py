@@ -14,7 +14,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 
-
 def env_bool(key: str, default: bool = False) -> bool:
     value = os.getenv(key)
     if value is None:

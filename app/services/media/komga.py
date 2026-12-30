@@ -10,6 +10,7 @@ from sqlalchemy import or_
 
 from app.extensions import db
 from app.models import Invitation, Library, User
+from app.services import fork_signup
 from app.services.invites import is_invite_valid
 
 from .client_base import (
@@ -316,7 +317,6 @@ class KomgaClient(RestApiMixin):
         if not users or not komga_users:
             return
 
-        from app.models import Library
         from app.services.media.utils import (
             DateHelper,
             LibraryAccessHelper,
@@ -461,20 +461,7 @@ class KomgaClient(RestApiMixin):
                 username, password, email, allow_downloads=allow_downloads
             )
 
-            if inv and inv.libraries:
-                library_ids = [
-                    lib.external_id
-                    for lib in inv.libraries
-                    if lib.server_id == current_server_id
-                ]
-            else:
-                library_ids = [
-                    lib.external_id
-                    for lib in Library.query.filter_by(
-                        enabled=True, server_id=current_server_id
-                    ).all()
-                ]
-
+            library_ids = fork_signup.invited_libraries(inv, current_server_id)
             self._set_library_access(user_id, library_ids)
 
             from app.services.expiry import calculate_user_expiry

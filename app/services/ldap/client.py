@@ -282,6 +282,8 @@ class LDAPClient:
         # the add without them, while LLDAP does not check. The username is
         # the only value available for both, and a mapped attribute keeps its
         # configured value.
+        if not email:  # directories refuse an empty mail value
+            del attrs[self.config.email_attribute]
         attrs.setdefault("cn", username)
         attrs.setdefault("sn", username)
 

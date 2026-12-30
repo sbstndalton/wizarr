@@ -5,12 +5,13 @@ import hashlib
 import logging
 import traceback
 from functools import wraps
-from urllib.parse import urlsplit
+from typing import Any, cast
 
 from flask import Blueprint, current_app, request
 from flask_login import current_user
 from flask_restx import Resource, abort
 from sqlalchemy import func
+from sqlalchemy.orm import selectinload
 
 from app.extensions import api, db
 from app.models import (
@@ -22,6 +23,7 @@ from app.models import (
     User,
     WebAuthnCredential,
 )
+from app.services.fork_signup import public_base
 from app.services.invites import create_invite
 from app.services.media.service import (
     delete_user,
@@ -71,6 +73,7 @@ def log_user_deletion_response(response):
     if request.method == "DELETE" and request.path.startswith("/api/users/"):
         logger.warning("User deletion API response: status=%s", response.status_code)
     return response
+
 
 # Create namespaces for organizing endpoints
 status_ns = api.namespace("status", description="System status operations")
@@ -172,7 +175,7 @@ def require_api_key_or_session(f):
 
 
 def _generate_invitation_url(code):
-    """Use a configured public URL without leaking an internal request host."""
+    """The invitation path, after the public address if one is configured."""
     try:
         from flask import url_for
 
@@ -183,24 +186,7 @@ def _generate_invitation_url(code):
         # Fallback to basic format
         path = f"/j/{code}"
 
-    public_url = current_app.config.get("WIZARR_PUBLIC_URL", "").strip()
-    if public_url:
-        try:
-            parsed = urlsplit(public_url)
-            valid = (
-                parsed.scheme == "https"
-                and parsed.hostname
-                and not parsed.username
-                and not parsed.password
-                and not parsed.query
-                and not parsed.fragment
-            )
-        except ValueError:
-            valid = False
-        if valid:
-            return public_url.rstrip("/") + path
-        logger.warning("Invalid WIZARR_PUBLIC_URL; returning relative invitation path")
-    return path
+    return public_base(current_app.config.get("WIZARR_PUBLIC_URL", "").strip()) + path
 
 
 def _calculate_invitation_status(invitation):
@@ -428,7 +414,9 @@ class UsersListResource(Resource):
 class UserResource(Resource):
     @api.doc("delete_user", security="apikey")
     @api.response(200, "User deleted successfully", success_message_model)
-    @api.response(502, "Media server deletion failed; local record retained", error_model)
+    @api.response(
+        502, "Media server deletion failed; local record retained", error_model
+    )
     @api.response(401, "Invalid or missing API key", error_model)
     @api.response(404, "User not found", error_model)
     @api.response(500, "Internal server error", error_model)
@@ -457,7 +445,9 @@ class UserResource(Resource):
             db.session.rollback()
             logger.error("Error deleting user %s: %s", user_id, str(e))
             logger.error(traceback.format_exc())
-            return {"error": "The media server could not delete this account. The local user record was kept; check the server connection and permissions."}, 502
+            return {
+                "error": "The media server could not delete this account. The local user record was kept; check the server connection and permissions."
+            }, 502
 
 
 @users_ns.route("/<int:user_id>/enable")
@@ -678,7 +668,12 @@ class InvitationsListResource(Resource):
         try:
             logger.info("API: Listing all invitations")
 
-            invitations = Invitation.query.all()
+            # Fork: a fixed number of queries, however long the list is
+            invitations = Invitation.query.options(
+                selectinload(cast(Any, Invitation.servers)),
+                selectinload(cast(Any, Invitation.used_by)),
+            ).all()
+            display_infos = {}
             invitations_list = []
 
             for invitation in invitations:
@@ -695,7 +690,10 @@ class InvitationsListResource(Resource):
                         servers = [server]
 
                 # Use server name resolver for display name logic
-                display_info = get_display_name_info(servers)
+                server_ids = tuple(server.id for server in servers)
+                if server_ids not in display_infos:
+                    display_infos[server_ids] = get_display_name_info(servers)
+                display_info = display_infos[server_ids]
 
                 # Convert specific_libraries from string to list of integers
                 specific_libraries = []
@@ -792,6 +790,15 @@ class InvitationsListResource(Resource):
                 }
                 return make_response(jsonify(response_data), 400)
 
+            # Fork: an id that no longer exists used to be dropped, and with no id
+            # left the invitation opened every library.
+            wanted = {str(lid) for lid in data.get("library_ids") or []}
+            known = Library.query.filter(Library.server_id.in_(server_ids))
+            unknown = sorted(wanted - {str(library.id) for library in known})
+            if unknown:
+                message = f"Library IDs {unknown} not found on the selected servers"
+                return {"error": message}, 400
+
             # Create a form-like object that create_invite expects
             class FormLike:
                 def __init__(self, data):
@@ -828,7 +835,7 @@ class InvitationsListResource(Resource):
                     "duration": data.get("duration", "unlimited"),
                     "unlimited": data.get("unlimited", True),
                     "libraries": [
-                        str(lid) for lid in data.get("library_ids", [])
+                        str(lid) for lid in data.get("library_ids") or []
                     ],  # Convert to strings
                     "allow_downloads": data.get("allow_downloads", False),
                     "allow_live_tv": data.get("allow_live_tv", False),

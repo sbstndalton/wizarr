@@ -7,10 +7,10 @@ import string
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from sqlalchemy import or_
 
 from app.extensions import db
 from app.models import Invitation, User
+from app.services import fork_signup
 from app.services.invites import is_invite_valid
 from app.services.media.utils import StandardizedPermissions
 
@@ -381,7 +381,7 @@ class NavidromeClient(RestApiMixin):
             return False, "Server configuration error"
 
         existing = User.query.filter(
-            or_(User.username == username, User.email == email),
+            fork_signup.same_account(username, email),
             User.server_id == server_id,
         ).first()
         if existing:

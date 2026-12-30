@@ -1,14 +1,12 @@
 import logging
-import os
-import uuid
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from sqlalchemy import or_
 
 from app.extensions import db
 from app.models import Invitation, Library, MediaServer, User
+from app.services import fork_signup
 from app.services.invites import is_invite_valid
 
 from .auth_headers import media_browser_auth_headers
@@ -22,10 +20,6 @@ from .utils import library_name_selected, newest_first
 
 if TYPE_CHECKING:
     from app.services.media.user_details import MediaUserDetails
-
-
-class JellyfinUsernameTaken(ValueError):
-    """The account name is already present on Jellyfin."""
 
 # Resized image requests. Jellyfin and Emby both accept maxWidth, maxHeight
 # and quality, and they only make an image smaller, never larger.
@@ -109,37 +103,13 @@ class JellyfinClient(RestApiMixin):
             return {}
 
     def create_user(self, username: str, password: str) -> str:
-        # The local Wizarr cache may not include accounts created in Jellyfin.
-        users = self.get("/Users").json()
-        if any(user.get("Name", "").casefold() == username.casefold() for user in users):
-            raise JellyfinUsernameTaken("Username already exists on Jellyfin.")
-        return self.post(
-            "/Users/New", json={"Name": username, "Password": password}
-        ).json()["Id"]
+        new_user = {"Name": username, "Password": password}
+        return fork_signup.new_account_id(
+            self, username, lambda: self.post("/Users/New", json=new_user)
+        )
 
     def set_policy(self, user_id: str, policy: dict) -> None:
         self.post(f"/Users/{user_id}/Policy", json=policy)
-
-    def apply_presentation_defaults(self, user_id: str) -> None:
-        """Copy only home presentation preferences from an opt-in template user."""
-        template = os.getenv("WIZARR_JELLYFIN_TEMPLATE_USER_ID", "").strip()
-        if not template:
-            return
-        template = uuid.UUID(template).hex
-        target = uuid.UUID(user_id).hex
-        if template == target:
-            return
-        path = "/DisplayPreferences/usersettings"
-        source = self.get(path, params={"userId": template, "client": "emby"}).json()
-        preferences = self.get(path, params={"userId": target, "client": "emby"}).json()
-        allowed = [f"homesection{i}" for i in range(10)] + [
-            "dashboardTheme", "tvhome", "useEpisodeImagesInNextUpAndResume", "useModularHome"
-        ]
-        custom = preferences.setdefault("CustomPrefs", {})
-        for key in allowed:
-            if key in source.get("CustomPrefs", {}):
-                custom[key] = source["CustomPrefs"][key]
-        self.post(path, params={"userId": target, "client": "emby"}, json=preferences)
 
     def delete_user(self, user_id: str) -> None:
         self.delete(f"/Users/{user_id}")
@@ -626,8 +596,8 @@ class JellyfinClient(RestApiMixin):
     ) -> tuple[bool, str]:
         if email and not EMAIL_RE.fullmatch(email):
             return False, "Invalid e-mail address."
-        if len(password) > 128:
-            return False, "Enter a password (up to 128 characters)."
+        if len(password) > fork_signup.MAX_PASSWORD:
+            return False, "Password must be at most 128 characters."
         if password != confirm:
             return False, "Passwords do not match."
 
@@ -637,36 +607,19 @@ class JellyfinClient(RestApiMixin):
 
         server_id = getattr(self, "server_id", None)
         existing = User.query.filter(
-            (or_(User.username == username, User.email == email) if email else User.username == username),
+            fork_signup.same_account(username, email),
             User.server_id == server_id,
         ).first()
         if existing:
             return False, "User or e-mail already exists."
 
+        user_id = None
         try:
             user_id = self.create_user(username, password)
             inv = Invitation.query.filter_by(code=code).first()
 
-            if inv and inv.libraries:
-                sections = [
-                    lib.external_id
-                    for lib in inv.libraries
-                    if lib.server_id == server_id
-                ]
-                logging.info(
-                    f"JELLYFIN: Using invitation libraries for user {username}: {sections}"
-                )
-            else:
-                sections = [
-                    lib.external_id
-                    for lib in Library.query.filter_by(
-                        enabled=True, server_id=server_id
-                    ).all()
-                ]
-                logging.info(
-                    f"JELLYFIN: No specific libraries, using all enabled: {sections}"
-                )
-
+            sections = fork_signup.invited_libraries(inv, server_id)
+            logging.info(f"JELLYFIN: Libraries for user {username}: {sections}")
             self._set_specific_folders(user_id, sections)
 
             # Use universal columns
@@ -720,21 +673,23 @@ class JellyfinClient(RestApiMixin):
                 }
             )
             db.session.commit()
+            new_id, user_id = user_id, None  # finished: never discard it now
 
-            try:
-                self.apply_presentation_defaults(user_id)
-            except Exception as exc:
-                # The account already exists: never report signup as failed and
-                # invite a duplicate retry just because optional styling failed.
-                logging.warning("Jellyfin presentation defaults could not be applied: %s", exc)
+            if self._server_type == "jellyfin":  # Emby has no such layout
+                fork_signup.copy_home_layout(self, new_id)
             return True, ""
 
-        except JellyfinUsernameTaken:
+        except fork_signup.UsernameTaken:
             db.session.rollback()
-            return False, "That username already exists on Jellyfin. Sign in with the existing account or choose a different username."
+            return (
+                False,
+                f"That username already exists on {self._server_type.title()}. Sign in with the existing account or choose a different username.",
+            )
         except Exception:
             logging.error("Jellyfin join error", exc_info=True)
             db.session.rollback()
+            if user_id:
+                fork_signup.discard_account(self, user_id)
             return False, "An unexpected error occurred."
 
     def _get_artwork_urls(

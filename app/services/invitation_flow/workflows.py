@@ -10,6 +10,7 @@ from flask import session, url_for
 from flask_babel import gettext as _
 
 from app.models import Invitation, MediaServer
+from app.services.fork_signup import SignupRules, signup_rules
 from app.services.media.service import get_client_for_media_server
 from app.services.ombi_client import invite_user_to_connections
 
@@ -76,6 +77,7 @@ def _create_join_form_template_data(
     if form is None:
         form = JoinForm()
     form.code.data = invitation.code
+    form.rules = signup_rules(invitation, servers)
 
     primary_server = servers[0] if servers else None
     server_type = primary_server.server_type if primary_server else "jellyfin"
@@ -218,7 +220,7 @@ class InvitationWorkflow(ABC):
         return successful, failed
 
     def _validate_join_form(
-        self, form_data: dict[str, Any]
+        self, form_data: dict[str, Any], rules: SignupRules
     ) -> tuple[bool, dict[str, Any], Any]:
         """Validate submitted account data using the public join form rules."""
         from werkzeug.datastructures import MultiDict
@@ -226,6 +228,7 @@ class InvitationWorkflow(ABC):
         from app.forms.join import JoinForm
 
         form = JoinForm(formdata=MultiDict(form_data))
+        form.rules = rules
         if not form.validate():
             return False, form_data, form
 
@@ -304,7 +307,9 @@ class FormBasedWorkflow(InvitationWorkflow):
         form_data: dict[str, Any],
     ) -> InvitationResult:
         """Process form submission."""
-        form_valid, validated_data, form = self._validate_join_form(form_data)
+        form_valid, validated_data, form = self._validate_join_form(
+            form_data, signup_rules(invitation, servers)
+        )
         if not form_valid:
             return self._create_auth_error_result(
                 invitation,

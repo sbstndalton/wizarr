@@ -1,4 +1,3 @@
-import re
 from flask import has_request_context, request, session
 from flask_wtf import FlaskForm
 from wtforms import PasswordField, StringField
@@ -12,6 +11,7 @@ from app.forms.validators import (
     USERNAME_PATTERN,
     strip_filter,
 )
+from app.services.fork_signup import SignupRules, username_from_link
 
 
 class JoinForm(FlaskForm):
@@ -35,9 +35,6 @@ class JoinForm(FlaskForm):
     )
     password = PasswordField(
         "Password",
-        validators=[
-            Length(max=128, message="Password must be at most 128 characters."),
-        ],
     )
     confirm_password = PasswordField(
         "Confirm password",
@@ -52,11 +49,24 @@ class JoinForm(FlaskForm):
         render_kw={"minlength": 6, "maxlength": 10},
     )
 
+    # Fork: what the invitation's servers need, see app/services/fork_signup.py
+    rules = SignupRules()
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if has_request_context() and request.method == "GET" and not self.username.data:
-            code = (request.view_args or {}).get("code")
-            saved = session.get("invite_prefill_username", "") if code == session.get("invite_prefill_code") else ""
-            candidate = request.args.get("username", "") or saved
-            candidate = re.sub(r"[^\w'.-]+", ".", candidate).strip(".")[:USERNAME_MAX_LENGTH]
-            self.username.data = candidate.ljust(USERNAME_MIN_LENGTH, "_") if candidate else ""
+            code = (request.view_args or {}).get("code") or ""
+            asked = request.args.get("username", "")
+            if not asked and code.lower() == session.get("invite_prefill_code"):
+                asked = session.get("invite_prefill_username", "")
+            self.username.data = username_from_link(asked)
+
+    def validate(self, extra_validators=None):
+        valid = super().validate(extra_validators)
+        if self.rules.needs_email and not self.email.data:
+            self.email.errors = ("This field is required.",)
+            valid = False
+        if error := self.rules.password_error(self.password.data or ""):
+            self.password.errors = (error,)
+            valid = False
+        return valid

@@ -2,3 +2,5 @@
 *.py text eol=lf
 Dockerfile text eol=lf
 *.yml text eol=lf
+# Upstream keeps this file with Windows line endings; leave it, or every clone shows it as changed.
+dev.py -text
