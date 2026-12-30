@@ -4,9 +4,15 @@ This is a community fork of **[wizarrrr/wizarr](https://github.com/wizarrrr/wiza
 
 ## Changes
 
-- Guest signup does not require email. The Jellyfin and hybrid signup screens omit the email field; a supplied email is still validated.
-- Jellyfin guest signup, including the password step after Plex sign-in on mixed Plex + Jellyfin invitations, accepts a blank password, or a password up to 128 characters without uppercase/number requirements. A supplied password must match its confirmation. Guest reset paths accept 1–128 characters. Administrator password requirements are unchanged. Other media backends may impose their own password rules.
-- Signup checks Jellyfin for existing usernames, including accounts missing from Wizarr's cache, and explains name conflicts instead of showing an unexpected error. API user deletion requires the media server to confirm removal; remote failures retain the local record and return an error. Deletion requests log only their response status for client troubleshooting.
+The signup rules live in `app/services/fork_signup.py`. Upstream's files hold only short calls into it, so upstream merges stay small. The rules are tested in `tests/test_fork_onboarding.py`.
+
+- **Email:** a guest is asked for one only when a server on the invitation needs it (Audiobookshelf, Drop, Komga, RomM) or the invitation makes a directory (LDAP) account. A supplied email is always validated. Guests without an email are told apart by username.
+- **Password:** Plex, Jellyfin and Emby accept a blank password, or up to 128 characters without uppercase or number requirements. With any other server or a directory account on the invitation, the password needs 8 characters. It must match its confirmation. Guest reset paths accept 1 to 128 characters. Administrator password requirements are unchanged.
+- **Mixed Plex invitations:** the accounts made after the Plex sign-in follow the same rules as all others. They get the invitation's libraries, the Jellyfin home layout and the Seerr import.
+- **Libraries:** a guest gets the libraries picked on the invitation. Where none is picked for a server, that means every library enabled in Wizarr, and never one that is disabled there. The invite form refuses a picker with no library ticked for one of its servers. The API refuses library IDs that do not exist on the invitation's servers.
+- **Names in use:** signup asks Jellyfin and Emby for existing usernames, including accounts missing from Wizarr's list, and explains the conflict.
+- **Failed signups:** an account that was only half made is removed again, so it cannot keep the server's default access or block the name. A finished account is never removed.
+- **Deleting users through the API** needs the media server to confirm it. When it does not, the local record stays and the API returns an error.
 - `/j/INVITECODE?username=Requested.Name` prefills an editable username. The name survives pre-invite wizard redirects and is normalized to the existing username format and length. It never replaces an applicant's posted username.
 - Invitation validation, approval, server permissions, and account creation remain in their existing paths. A name in a URL does not grant access.
 - Set `WIZARR_PUBLIC_URL=https://your-public-wizarr-host` to return complete invitation links in the API's existing `url` field on creation and listing. Without it, upstream's relative `/j/CODE` response is preserved. The `code` field remains the invitation identifier. A client copying only `code` must use `url` to share a complete link; this fork cannot change a closed-source client's copy button.
@@ -16,7 +22,7 @@ The companion [Jellyfin Wizarr Requests plugin](https://github.com/sbstndalton/j
 Optional onboarding integrations:
 
 - `WIZARR_IMPORT_JELLYFIN_TO_SEERR=true` imports the exact newly created Jellyfin identity into a Seerr/Jellyseerr connection mapped to that media server. Configure its URL and API key in Wizarr. Seerr assigns its own default permissions; no admin privileges or signup passwords are sent. Existing identities are verified by Jellyfin ID, so retries do not duplicate them. Name/email collisions are reported for review, never silently linked to an old account.
-- `WIZARR_JELLYFIN_TEMPLATE_USER_ID=<Jellyfin user UUID>` copies that user's Apple TV/theme choice, home-row order, and other whitelisted home presentation preferences to new Jellyfin accounts. It copies no credentials, permissions, playback history, or arbitrary custom preferences. Configure Jellyfin Enhanced's own default user settings separately for its per-user features. Optional layout or companion failures are logged without pretending that the already-created Jellyfin account does not exist.
+- `WIZARR_JELLYFIN_TEMPLATE_USER_ID=<Jellyfin user UUID>` copies that user's Apple TV/theme choice, home-row order, and other whitelisted home presentation preferences to new Jellyfin accounts. It copies no credentials, permissions, playback history, or arbitrary custom preferences. Configure Jellyfin Enhanced's own default user settings separately for its per-user features. Both run in the background. A failure is logged and never holds up or undoes the signup.
 
 Omitting email also means that email-based account recovery cannot deliver a message for those accounts. A server administrator can handle recovery. Username query parameters can appear in browser history and proxy logs; do not include passwords or other secrets in them.
 
@@ -54,10 +60,8 @@ git switch -c update-upstream-YYYY-MM-DD
 git merge upstream/main
 # Resolve conflicts while retaining the changes described above.
 docker build -t wizarr-fork-check .
-docker run --rm --network none -e PYTHONPATH=/app \
-  --entrypoint /app/.venv/bin/python \
-  -v "$PWD/tests/fork_onboarding_smoke.py:/tmp/fork_onboarding_smoke.py:ro" \
-  wizarr-fork-check /tmp/fork_onboarding_smoke.py
+uv run pytest --ignore=tests/e2e
+tests/fork-image-check.sh wizarr-fork-check
 git push -u origin update-upstream-YYYY-MM-DD
 ```
 
@@ -65,4 +69,4 @@ If `upstream` already exists, skip the `remote add` command. Open a pull request
 
 [Compare this fork with upstream](https://github.com/wizarrrr/wizarr/compare/main...sbstndalton:wizarr:main). Merging an update never deploys it. Only a published release does, and only on a server set up to follow `stable`.
 
-The dedicated **Fork build and onboarding checks** workflow builds the full image and runs isolated synthetic checks. Upstream publishing/Discord/translation workflows remain in source for easier merges but are disabled in this fork's GitHub settings. Keep them disabled when syncing upstream. This fork publishes only through **Fork release image** (`fork-release.yml`). Agent folders and instruction files are excluded from the current fork source.
+The dedicated **Fork build and onboarding checks** workflow builds the full image and signs a guest up on it against stand-in servers. Upstream publishing/Discord/translation workflows remain in source for easier merges but are disabled in this fork's GitHub settings. Keep them disabled when syncing upstream. This fork publishes only through **Fork release image** (`fork-release.yml`). Agent folders and instruction files are excluded from the current fork source.

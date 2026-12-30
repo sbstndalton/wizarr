@@ -26,6 +26,8 @@ def _client(password_error=None):
 
     client.post = Mock(side_effect=post)
     client.delete_user = Mock()
+    client.get = Mock()  # Fork: the name is checked first
+    client.get.return_value.json.return_value = []
     return client
 
 
