@@ -1,0 +1,87 @@
+name: Fork release image
+
+# Publishing a release in this fork builds its image, runs the fork's checks on it and pushes that same image to
+#   ghcr.io/<owner>/wizarr:<release tag>   and   ghcr.io/<owner>/wizarr:stable
+# Merges to main and pre-releases publish nothing. A server that follows :stable gets releases only.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.release.prerelease == false && contains(github.event.release.tag_name, '-sbstndalton.')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/wizarr
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the version and that it is on main
+        run: |
+          if ! [[ "$VERSION" =~ ^20[0-9]{2}\.[0-9]+\.[0-9]+-sbstndalton\.[0-9]+$ ]]; then
+            echo "::error::Name the release tag like 2026.12.0-sbstndalton.1, not '$VERSION'."; exit 1
+          fi
+          grep -qF "$VERSION" FORK.md || { echo "::error::FORK.md does not mention $VERSION. Bump it before releasing."; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::The release tag is not on main."; exit 1; }
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: |
+            APP_VERSION=${{ env.VERSION }}
+            VCS_REF=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check guest onboarding without network or production data
+        run: |
+          docker run --rm --network none -e PYTHONPATH=/app \
+            --entrypoint /app/.venv/bin/python \
+            -v "$PWD/tests/fork_onboarding_smoke.py:/tmp/fork_onboarding_smoke.py:ro" \
+            "$IMAGE:$VERSION" /tmp/fork_onboarding_smoke.py
+
+      - name: Check that it starts and reports its version
+        run: |
+          docker run -d --name boot --network none "$IMAGE:$VERSION"
+          for _ in $(seq 1 60); do
+            if docker exec boot curl -fsS http://127.0.0.1:5690/health; then
+              test "$(docker exec boot printenv APP_VERSION)" = "$VERSION"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs --tail 100 boot
+          exit 1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the image that was checked
+        run: |
+          docker push "$IMAGE:$VERSION"
+          docker tag "$IMAGE:$VERSION" "$IMAGE:stable"
+          docker push "$IMAGE:stable"
