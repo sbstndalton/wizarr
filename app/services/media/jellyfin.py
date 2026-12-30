@@ -103,13 +103,10 @@ class JellyfinClient(RestApiMixin):
             return {}
 
     def create_user(self, username: str, password: str) -> str:
-        # Fork: Wizarr's own list may not have the accounts made in Jellyfin.
-        taken = {user.get("Name", "").casefold() for user in self.get("/Users").json()}
-        if username.casefold() in taken:
-            raise fork_signup.UsernameTaken(f"{username} already exists on Jellyfin")
-        return self.post(
-            "/Users/New", json={"Name": username, "Password": password}
-        ).json()["Id"]
+        new_user = {"Name": username, "Password": password}
+        return fork_signup.new_account_id(
+            self, username, lambda: self.post("/Users/New", json=new_user)
+        )
 
     def set_policy(self, user_id: str, policy: dict) -> None:
         self.post(f"/Users/{user_id}/Policy", json=policy)
@@ -686,7 +683,7 @@ class JellyfinClient(RestApiMixin):
             db.session.rollback()
             return (
                 False,
-                "That username already exists on Jellyfin. Sign in with the existing account or choose a different username.",
+                f"That username already exists on {self._server_type.title()}. Sign in with the existing account or choose a different username.",
             )
         except Exception:
             logging.error("Jellyfin join error", exc_info=True)

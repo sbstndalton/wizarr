@@ -194,8 +194,9 @@ class EmbyClient(JellyfinClient):
         error raised, so no account is left without a password.
         """
         # Step 1: Create user without password
-        user = self.post("/Users/New", json={"Name": username}).json()
-        user_id = user["Id"]
+        user_id = fork_signup.new_account_id(
+            self, username, lambda: self.post("/Users/New", json={"Name": username})
+        )
 
         # Step 2: Set password
         try:

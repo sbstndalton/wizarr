@@ -374,7 +374,7 @@ def join():
 
         form = JoinForm()
         form.code.data = code
-        form.rules = fork_signup.signup_rules(invitation, [server])
+        form.rules = fork_signup.signup_rules(invitation, servers)
         colors = _get_server_colors(server_type)
         return render_template(
             "welcome-jellyfin.html",
@@ -650,15 +650,20 @@ def _create_remaining_accounts(
         try:
             client = get_client_for_media_server(srv)
             permissions = _media_permission_flags(invitation, srv)
+            libraries = fork_signup.invited_libraries(invitation, srv.id)
             if media_browser:
                 uid = unfinished = client.create_user(username, pw)
                 permissions = _apply_safe_media_user_policy(
                     client, uid, invitation, srv
                 )
-                if libraries := fork_signup.invited_libraries(invitation, srv.id):
+                if libraries:
                     client._set_specific_folders(uid, libraries)
             else:
-                uid = client.create_user(username, pw, email=email)
+                uid = unfinished = client.create_user(username, pw, email=email)
+                if srv.server_type == "audiobookshelf":
+                    client._set_specific_libraries(
+                        uid, libraries, permissions["allow_downloads"]
+                    )
 
             # Calculate server-specific expiry for this user
             user_expires = calculate_user_expiry(invitation, srv.id)

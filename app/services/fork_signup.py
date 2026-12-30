@@ -15,6 +15,7 @@ from os import getenv
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+import requests
 from sqlalchemy import or_
 
 from app.config import env_bool
@@ -56,7 +57,12 @@ def signup_rules(
     makes up one that nobody knows.
     """
     types = {server.server_type for server in servers}
-    ldap = invitation is not None and invitation.create_ldap_user is True
+    from app.services.ldap.invitation_ldap import InvitationLDAPHandler
+
+    ldap = (
+        invitation is not None
+        and InvitationLDAPHandler(invitation).should_create_ldap_user()
+    )
     return SignupRules(
         needs_email=ldap or bool(types & _EMAIL_SERVERS),
         min_password=8 if ldap or types - _BLANK_PASSWORD_SERVERS else 0,
@@ -87,14 +93,59 @@ class UsernameTaken(ValueError):
 def invited_libraries(invitation: Invitation | None, server_id: int | None) -> list:
     """The server's own ids of the libraries that the invitation opens on it.
 
-    No library picked on this server means every library enabled in Wizarr.
+    No library picked on this server means every library enabled in Wizarr. An
+    empty list opens everything, so it is only for a server without a scan yet.
     """
     chosen = cast(Any, invitation.libraries if invitation else None) or []
     picked = [x.external_id for x in chosen if x.server_id == server_id]
-    return picked or [
-        library.external_id
-        for library in Library.query.filter_by(enabled=True, server_id=server_id)
-    ]
+    if picked:
+        return picked
+    known = Library.query.filter_by(server_id=server_id).all()
+    enabled = [library.external_id for library in known if library.enabled]
+    return enabled or (["no enabled library"] if known else [])
+
+
+def server_without_a_library(
+    servers: Iterable[MediaServer], picked: Iterable[Library]
+) -> MediaServer | None:
+    """The first server that would open everything although none was picked on it."""
+    covered = {library.server_id for library in picked}
+    for server in servers:
+        if (
+            server.id not in covered
+            and Library.query.filter_by(server_id=server.id, enabled=True).first()
+        ):
+            return server
+    return None
+
+
+def refuse_taken_name(client, username: str) -> None:
+    """Ask the server itself: Wizarr's list lacks the accounts made elsewhere."""
+    if _account_id(client, username):
+        raise UsernameTaken(f"{username} already exists on the media server")
+
+
+def _account_id(client, username: str) -> str | None:
+    for user in client.get("/Users").json():
+        if user.get("Name", "").casefold() == username.casefold():
+            return user["Id"]
+    return None
+
+
+def new_account_id(client, username: str, create: Callable[[], Any]) -> str:
+    """Create an account whose name was free, also when the answer gets lost.
+
+    A slow server may finish the account after the timeout. Left alone, it would
+    open every library and block the name.
+    """
+    refuse_taken_name(client, username)
+    try:
+        return create().json()["Id"]
+    except requests.Timeout:
+        user_id = _account_id(client, username)
+        if user_id is None:
+            raise
+        return user_id
 
 
 def discard_account(client, user_id: str) -> None:
@@ -141,7 +192,10 @@ def _in_background(what: str, job: Callable[..., None], *args) -> None:
         except Exception as exc:
             logger.warning("%s failed, the account itself is fine: %s", what, exc)
 
-    threading.Thread(target=run, name=what, daemon=True).start()
+    try:
+        threading.Thread(target=run, name=what, daemon=True).start()
+    except RuntimeError as exc:
+        logger.warning("%s was not started: %s", what, exc)
 
 
 # ─── Jellyfin home layout ───────────────────────────────────────────────────

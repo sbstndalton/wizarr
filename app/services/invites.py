@@ -15,6 +15,7 @@ from app.models import (
     invitation_servers,
     invitation_users,
 )
+from app.services import fork_signup
 from app.services.plex_restrictions import PlexRestrictions
 
 MIN_CODESIZE = 6  # Minimum allowed invite code length
@@ -130,6 +131,14 @@ def create_invite(form: Any) -> Invitation:
             "Select at least one library, or leave the library selector "
             "untouched to grant access to all enabled libraries."
         )
+    if form.get("library_picker_used"):
+        # Fork: the same goes for each server, not only for all of them together.
+        bare = fork_signup.server_without_a_library(servers, resolved_libraries)
+        if bare:
+            raise ValueError(
+                f"Select at least one library of {bare.name}, or leave that "
+                "server out of the invitation."
+            )
 
     # Only a Plex share can carry these filters.
     restrictions = (

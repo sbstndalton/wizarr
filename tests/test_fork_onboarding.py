@@ -183,8 +183,71 @@ def test_failed_signup_leaves_no_jellyfin_account(client, session, servers, mixe
     assert list(servers.users.values()) == ["viewer"]
 
 
-def test_mixed_signup_says_when_the_plex_name_is_taken(client, session, servers):
-    invitation = _invite(session, servers, "TAKEN1", PLEX, "jellyfin")
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("server_type", ["jellyfin", "emby"])
+def test_an_account_made_after_the_timeout_is_still_set_up(
+    client, session, servers, monkeypatch, server_type, mixed
+):
+    """Left alone it would open every library, and the guest knows the password."""
+    from app.services.media.jellyfin import JellyfinClient
+
+    monkeypatch.setattr(JellyfinClient, "timeout", 0.4)
+    servers.delay["/Users/New"] = 0.8
+    servers.libraries = ["movies", "shows"]
+    types = (PLEX, server_type) if mixed else (server_type,)
+    invitation = _invite(session, servers, "LOST01", *types, seerr=False)
+    server = invitation.servers[-1]
+    invitation.libraries.append(
+        Library(name="movies", external_id="movies", enabled=True, server=server)
+    )
+    session.commit()
+
+    if mixed:
+        _after_plex(client, session, invitation)
+        response = client.post("/j/LOST01/password", data={})
+    else:
+        response = _signup(client, "LOST01", "viewer")
+
+    assert response.status_code == 302
+    assert servers.policies[_new_id(servers, "viewer")]["EnabledFolders"] == ["movies"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_mixed_audiobookshelf_account_gets_the_invited_rights(
+    client, session, servers, monkeypatch, fails
+):
+    invitation = _invite(session, servers, "SHELF1", PLEX, "audiobookshelf")
+    shelf = invitation.servers[-1]
+    invitation.libraries.append(
+        Library(name="Books", external_id="books", enabled=True, server=shelf)
+    )
+    session.commit()
+    _after_plex(client, session, invitation)
+    if fails:
+        from app.services import expiry
+
+        monkeypatch.setattr(expiry, "calculate_user_expiry", lambda *_: 1 / 0)
+    response = client.post(
+        "/j/SHELF1/password",
+        data={"password": "long enough", "confirm": "long enough"},
+    )
+
+    if fails:
+        assert response.status_code == 200
+        assert servers.shelf == {}
+        return
+    assert response.status_code == 302
+    (user,) = servers.shelf.values()
+    assert user["librariesAccessible"] == ["books"]
+    assert user["permissions"]["accessAllLibraries"] is False
+    assert user["permissions"]["download"] is False
+
+
+@pytest.mark.parametrize("server_type", ["jellyfin", "emby"])
+def test_mixed_signup_says_when_the_plex_name_is_taken(
+    client, session, servers, server_type
+):
+    invitation = _invite(session, servers, "TAKEN1", PLEX, server_type)
     servers.users["9" * 32] = "Viewer"
     _after_plex(client, session, invitation)
 
@@ -250,6 +313,8 @@ def test_second_guest_without_an_email_is_not_a_duplicate(
         (("emby",), False, False),
         (("navidrome",), False, True),
         (("audiobookshelf",), True, True),
+        (("komga",), True, True),
+        (("romm",), True, True),
         (("jellyfin", "audiobookshelf"), True, True),
     ],
 )
@@ -268,6 +333,39 @@ def test_form_asks_for_what_the_servers_need(
     if needs_more:
         assert servers.calls == []
         assert ('name="email"' in refused.get_data(as_text=True)) is email
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_directory_accounts_need_an_email_and_a_password(session, servers, enabled):
+    from app.models import LDAPConfiguration
+    from app.services.fork_signup import signup_rules
+
+    invitation = _invite(session, servers, "LDAP01", "jellyfin", create_ldap_user=True)
+    if enabled is not None:
+        session.add(
+            LDAPConfiguration(
+                enabled=enabled,
+                server_url="ldap://localhost",
+                service_account_dn="cn=a",
+                service_account_password_encrypted="x",
+                user_base_dn="ou=b",
+            )
+        )
+        session.commit()
+
+    rules = signup_rules(invitation, invitation.servers)
+
+    assert rules.needs_email is bool(enabled)
+    assert rules.min_password == (8 if enabled else 0)
+
+
+def test_old_join_address_shows_the_rules_of_every_server(client, session, servers):
+    _invite(session, servers, "OLDWAY", "jellyfin", "audiobookshelf")
+
+    page = client.post("/join", data={"code": "OLDWAY"}).get_data(as_text=True)
+
+    assert 'name="email"' in page
+    assert "leave blank for no password" not in page
 
 
 def test_mixed_password_step_keeps_the_rule_of_the_strictest_server(
@@ -388,6 +486,55 @@ def test_only_the_invited_libraries_are_open(
     assert sorted(policy["EnabledFolders"]) == opened
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("server_type", ["jellyfin", "emby"])
+def test_libraries_that_are_all_disabled_stay_closed(
+    client, session, servers, server_type, mixed
+):
+    types = (PLEX, server_type) if mixed else (server_type,)
+    invitation = _invite(session, servers, "CLOSED", *types, seerr=False)
+    server = invitation.servers[-1]
+    session.add(
+        Library(name="hidden", external_id="hidden", enabled=False, server=server)
+    )
+    session.commit()
+    servers.libraries = ["hidden"]
+    if mixed:
+        _after_plex(client, session, invitation)
+        assert client.post("/j/CLOSED/password", data={}).status_code == 302
+    else:
+        assert _signup(client, "CLOSED", "viewer").status_code == 302
+
+    policy = servers.policies[f"{1:032x}"]
+    assert (policy["EnableAllFolders"], policy["EnabledFolders"]) == (False, [])
+
+
+def test_an_invite_must_open_a_library_on_each_server(session, servers):
+    """Without one the guest would get every enabled library there."""
+    from werkzeug.datastructures import MultiDict
+
+    from app.services.invites import create_invite
+
+    movies, private = (_server(servers, t) for t in ("jellyfin", "emby"))
+    session.add_all([movies, private])
+    session.flush()
+    for server, name in ((movies, "movies"), (private, "private")):
+        session.add(Library(name=name, external_id=name, enabled=True, server=server))
+    session.commit()
+    ids = {library.name: str(library.id) for library in Library.query}
+
+    def form(*libraries):
+        return MultiDict(
+            [("server_ids", str(movies.id)), ("server_ids", str(private.id))]
+            + [("expires", "never"), ("library_picker_used", "1")]
+            + [("libraries", ids[name]) for name in libraries]
+        )
+
+    with pytest.raises(ValueError, match="library of Emby"):
+        create_invite(form("movies"))
+    assert len(create_invite(form("movies", "private")).libraries) == 2
+
+
 # ─── What the guest may type ────────────────────────────────────────────────
 
 
@@ -491,6 +638,11 @@ def test_seerr_must_confirm_the_import(session, servers):
     with pytest.raises(RuntimeError):
         import_into_seerr(connection, "d" * 32)
 
+    servers.fail.clear()
+    servers.seerr_link = "e" * 32  # another account with this name or email
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        import_into_seerr(connection, "d" * 32)
+
 
 # ─── API ────────────────────────────────────────────────────────────────────
 
@@ -533,21 +685,36 @@ def test_api_keeps_a_user_that_the_server_could_not_delete(session, servers):
     assert session.get(User, user_id) is None
 
 
-def test_a_late_failure_never_removes_a_finished_account(
-    client, session, servers, monkeypatch
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("no_threads", [False, True])
+def test_a_late_failure_never_undoes_a_finished_account(
+    client, session, servers, monkeypatch, mixed, no_threads
 ):
+    from types import SimpleNamespace
+
     from app.services import fork_signup
 
-    def fail(*_args):
+    def fail(*_args, **_kwargs):
         raise RuntimeError("late")
 
-    monkeypatch.setattr(fork_signup, "copy_home_layout", fail)
-    _invite(session, servers, "LATE01", "jellyfin")
+    types = (PLEX, "jellyfin") if mixed else ("jellyfin",)
+    invitation = _invite(session, servers, "LATE01", *types)
+    if mixed:
+        _after_plex(client, session, invitation)
+    if no_threads:
+        monkeypatch.setattr(fork_signup, "threading", SimpleNamespace(Thread=fail))
+    else:
+        monkeypatch.setattr(fork_signup, "copy_home_layout", fail)
+    if mixed:
+        response = client.post("/j/LATE01/password", data={})
+    else:
+        response = _signup(client, "LATE01", "viewer")
 
-    _signup(client, "LATE01", "viewer")
-
+    if no_threads:  # an extra that cannot start is no reason to refuse the guest
+        assert response.status_code == 302
     assert list(servers.users.values()) == ["viewer"]
-    assert User.query.filter_by(username="viewer").count() == 1
+    jellyfin = invitation.servers[-1].id
+    assert User.query.filter_by(username="viewer", server_id=jellyfin).count() == 1
 
 
 def test_api_refuses_libraries_that_do_not_exist(app, client, session, servers):
