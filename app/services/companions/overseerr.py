@@ -7,12 +7,14 @@ API, so this client also works with an instance that still runs either one.
 
 import logging
 import os
+import re
 import time
 import uuid
 
 import requests
 
 from app.models import Connection, User
+from app.services import outbound
 
 from .base import CompanionClient
 
@@ -40,7 +42,7 @@ def _open_session(
         The session to post with, the headers it needs, and the status
         response, which the caller may want for its own reasons
     """
-    session = requests.Session()
+    session = outbound.guarded_session()
     headers: dict[str, str] = {}
 
     try:
@@ -179,13 +181,13 @@ class OverseerrClient(CompanionClient):
             media_id = uuid.UUID(user.token).hex
             base = connection.url.rstrip("/")
             headers = {"X-Api-Key": connection.api_key}
-            response = requests.post(base + "/api/v1/user/import-from-jellyfin",
+            response = outbound.post(base + "/api/v1/user/import-from-jellyfin",
                 json={"jellyfinUserIds": [media_id]}, headers=headers, timeout=15, allow_redirects=False)
             if response.status_code not in (200, 201):
                 return {"status": "error", "message": f"Seerr Jellyfin import failed (HTTP {response.status_code}); Jellyfin account retained."}
             # An existing identity makes import return an empty list. Verify by
             # media ID so retries are safe and email/name collisions stay errors.
-            found = requests.get(base + "/api/v1/user/jellyfin/" + media_id,
+            found = outbound.get(base + "/api/v1/user/jellyfin/" + media_id,
                 headers=headers, timeout=15, allow_redirects=False)
             if found.status_code != 200 or (found.json().get("jellyfinUserId") or "").replace("-", "").lower() != media_id:
                 return {"status": "error", "message": "Seerr did not confirm the imported Jellyfin identity."}
@@ -231,7 +233,7 @@ class OverseerrClient(CompanionClient):
             if not connection.url or not connection.api_key:
                 return {"status": "error", "message": "Configure the Seerr URL and API key for Jellyfin import."}
             try:
-                response = requests.get(connection.url.rstrip("/") + "/api/v1/user?take=1&skip=0",
+                response = outbound.get(connection.url.rstrip("/") + "/api/v1/user?take=1&skip=0",
                     headers={"X-Api-Key": connection.api_key}, timeout=10, allow_redirects=False)
                 if response.status_code == 200 and isinstance(response.json().get("results"), list):
                     return {"status": "success", "message": "Seerr API reachable; automatic Jellyfin import enabled."}
@@ -277,6 +279,10 @@ class OverseerrClient(CompanionClient):
 
         try:
             version = str(status.json()["version"])
+            # The version goes into the message, so accept only a version
+            # string, never other text from the reply.
+            if not re.fullmatch(r"[\w.+-]{1,32}", version):
+                raise ValueError(version)
         except Exception:
             return {
                 "status": "error",

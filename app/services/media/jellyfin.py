@@ -4,7 +4,6 @@ import uuid
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
-import requests
 import structlog
 from sqlalchemy import or_
 
@@ -13,7 +12,12 @@ from app.models import Invitation, Library, MediaServer, User
 from app.services.invites import is_invite_valid
 
 from .auth_headers import media_browser_auth_headers
-from .client_base import EMAIL_RE, RestApiMixin, register_media_client
+from .client_base import (
+    EMAIL_RE,
+    RestApiMixin,
+    get_http_session,
+    register_media_client,
+)
 from .utils import library_name_selected, newest_first
 
 if TYPE_CHECKING:
@@ -89,7 +93,7 @@ class JellyfinClient(RestApiMixin):
         """
         try:
             if url and token:
-                response = requests.get(
+                response = get_http_session().get(
                     f"{url.rstrip('/')}/Library/MediaFolders",
                     headers=media_browser_auth_headers(token),
                     timeout=10,
